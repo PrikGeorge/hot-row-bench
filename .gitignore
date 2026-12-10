@@ -1,0 +1,16 @@
+# Run artefacts: CSV samples, k6 summaries, logs. Keep the directory itself.
+results/*
+!results/.gitkeep
+
+# App build output
+app/target/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Local CPU pinning layout (PIN=1 PIN_FILE=...), Python caches
+docker-compose.pin*.yml
+__pycache__/

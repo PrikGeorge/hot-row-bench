@@ -1,0 +1,123 @@
+# Every BENCH_* variable is read explicitly here (no relaxed binding).
+spring:
+  application:
+    name: hot-row-bench
+  main:
+    banner-mode: "off"
+  threads:
+    virtual:
+      enabled: true
+  # BENCH_STRATEGY is added as a profile in main(); the group decides the pool flavour.
+  profiles:
+    group:
+      pessimistic: jpa
+      pessimistic-nokey: jpa
+      pessimistic-forupdate: jpa
+      optimistic: jpa
+      atomic: jdbc
+      ledger: jdbc
+      ledger-running: jdbc
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:55432/bench}
+    username: ${DB_USER:bench}
+    password: ${DB_PASSWORD:bench}
+    hikari:
+      pool-name: bench
+      maximum-pool-size: ${BENCH_POOL_SIZE:50}
+      minimum-idle: ${BENCH_POOL_SIZE:50}
+      connection-timeout: ${BENCH_POOL_TIMEOUT_MS:5000}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none
+  lifecycle:
+    timeout-per-shutdown-phase: 3s
+
+bench:
+  strategy: ${BENCH_STRATEGY:atomic}
+  instance: ${BENCH_INSTANCE:app1}
+  hot-wallet-id: ${BENCH_HOT_WALLET_ID:1}
+  lock-timeout-ms: ${BENCH_LOCK_TIMEOUT_MS:3000}
+  lock-timeout-mode: ${BENCH_LOCK_TIMEOUT_MODE:session}
+  statement-timeout-ms: ${BENCH_STATEMENT_TIMEOUT_MS:5000}
+  tx-timeout-s: ${BENCH_TX_TIMEOUT_S:0}
+  bulkhead:
+    mode: ${BENCH_BULKHEAD:off}
+    limit: ${BENCH_BULKHEAD_LIMIT:10}
+    scope: ${BENCH_BULKHEAD_SCOPE:all}
+    wait-ms: ${BENCH_BULKHEAD_WAIT_MS:${BENCH_POOL_TIMEOUT_MS:5000}}
+  retry:
+    on-lock-timeout: ${BENCH_RETRY_ON_LOCK_TIMEOUT:false}
+    max-retries: ${BENCH_RETRY_MAX_RETRIES:5}
+    delay-ms: ${BENCH_RETRY_DELAY_MS:2}
+    jitter-ms: ${BENCH_RETRY_JITTER_MS:2}
+    multiplier: ${BENCH_RETRY_MULTIPLIER:2}
+    max-delay-ms: ${BENCH_RETRY_MAX_DELAY_MS:100}
+  rollup:
+    enabled: ${BENCH_ROLLUP_ENABLED:false}
+    interval-ms: ${BENCH_ROLLUP_INTERVAL_MS:1000}
+    min-rows: ${BENCH_ROLLUP_MIN_ROWS:32}
+
+server:
+  port: 8080
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  metrics:
+    tags:
+      application: hot-row-bench
+      instance: ${BENCH_INSTANCE:app1}
+      strategy: ${BENCH_STRATEGY:atomic}
+    distribution:
+      percentiles-histogram:
+        "[http.server.requests]": true
+        # p99 of the wait for a pooled connection (otherwise Hikari exposes only count/sum/max)
+        "[hikaricp.connections.acquire]": true
+
+# SQL is not logged by default. BENCH_SQL_LOG=debug prints every statement
+# (Hibernate SQL for the JPA strategies, JdbcTemplate SQL for the JDBC ones).
+logging:
+  level:
+    org.hibernate.SQL: ${BENCH_SQL_LOG:info}
+    org.springframework.jdbc.core.JdbcTemplate: ${BENCH_SQL_LOG:info}
+    # Hibernate logs every SQL error twice at WARN (SQLState + message); under thousands of
+    # lock/pool timeouts per second that floods the disk. Outcomes are counted in bench_ops_total.
+    org.hibernate.orm.jdbc.error: error
+    org.hibernate.engine.jdbc.spi.SqlExceptionHelper: error
+
+---
+# pessimistic, pessimistic-nokey, pessimistic-forupdate, optimistic
+spring:
+  config:
+    activate:
+      on-profile: jpa
+  datasource:
+    hikari:
+      # Spring opens the transaction itself; Hibernate is told the connection is already
+      # non-autocommit and skips getAutoCommit/setAutoCommit round trips.
+      auto-commit: false
+  jpa:
+    properties:
+      hibernate:
+        connection:
+          provider_disables_autocommit: true
+
+---
+# atomic, ledger, ledger-running: plain JDBC, no ORM in the path
+spring:
+  config:
+    activate:
+      on-profile: jdbc
+  datasource:
+    hikari:
+      # One statement = one transaction. With auto-commit=false Hikari would roll back an
+      # UPDATE executed outside a transaction when the connection is returned.
+      auto-commit: true
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.hibernate.autoconfigure.HibernateJpaAutoConfiguration
+      - org.springframework.boot.hibernate.autoconfigure.metrics.HibernateMetricsAutoConfiguration
+      - org.springframework.boot.data.jpa.autoconfigure.DataJpaRepositoriesAutoConfiguration

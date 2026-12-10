@@ -1,0 +1,484 @@
+# Custom postgres_exporter queries for the hot-row bench (PostgreSQL 18).
+#
+# Loaded through --extend.query-path / PG_EXPORTER_EXTEND_QUERY_PATH.
+# In postgres_exporter v0.21.1 the flag is marked DEPRECATED but still works;
+# if a future release drops it, the same SQL moves to a sql_exporter
+# (burningalchemist/sql_exporter) job without changing metric names.
+#
+# Every series is named <query key>_<column>, all start with hotrow_.
+# The exporter connects to the database `bench`, so current_database() = bench.
+# Each query runs once per Prometheus scrape (5 s) and costs well under 1 ms,
+# except the two probes (EXPLAIN ANALYZE of one hot-row lookup), which cost
+# exactly one extra lookup per 5 s against hundreds per second from the load.
+#
+# The hot wallet id is hard-coded to 1 (DESIGN.md: BENCH_HOT_WALLET_ID = 1).
+
+# ---------------------------------------------------------------------------
+# Wait events of non-idle sessions in `bench` (5 s snapshot; the 100 ms
+# sampler in observe/ stays the source for the article). "CPU" means an active
+# session with no wait event: running on CPU or in an uninstrumented wait.
+# The article's key events are always emitted (0 when absent), so stacked
+# panels and exported JSON have explicit zeros instead of gaps.
+# ---------------------------------------------------------------------------
+hotrow_wait:
+  query: |
+    WITH s AS (
+      SELECT CASE WHEN backend_type = 'client backend' THEN 'client' ELSE backend_type END AS backend,
+             CASE WHEN state LIKE 'idle in transaction%' THEN 'idle_in_tx' ELSE coalesce(state, 'none') END AS state,
+             coalesce(wait_event_type, 'CPU') AS wait_event_type,
+             coalesce(wait_event, 'CPU') AS wait_event
+      FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND pid <> pg_backend_pid()
+        AND state IS DISTINCT FROM 'idle'
+    ), base(backend, state, wait_event_type, wait_event) AS (
+      VALUES ('client', 'active', 'CPU', 'CPU'),
+             ('client', 'active', 'Lock', 'transactionid'),
+             ('client', 'active', 'Lock', 'tuple'),
+             ('client', 'active', 'Lock', 'advisory'),
+             ('client', 'active', 'IO', 'WalSync'),
+             ('client', 'active', 'LWLock', 'WALWrite'),
+             ('client', 'active', 'LWLock', 'WALInsert'),
+             ('client', 'idle_in_tx', 'Client', 'ClientRead')
+    )
+    SELECT backend, state, wait_event_type, wait_event, sum(n)::float8 AS sessions
+    FROM (SELECT b.*, 0 AS n FROM base b
+          UNION ALL
+          SELECT s.*, 1 AS n FROM s) x
+    GROUP BY 1, 2, 3, 4
+  master: true
+  metrics:
+    - backend:
+        usage: "LABEL"
+        description: "client (client backend) or the backend_type of a background process (autovacuum worker, ...)"
+    - state:
+        usage: "LABEL"
+        description: "active / idle_in_tx / fastpath function call"
+    - wait_event_type:
+        usage: "LABEL"
+        description: "pg_stat_activity.wait_event_type, CPU when the active session waits on nothing"
+    - wait_event:
+        usage: "LABEL"
+        description: "pg_stat_activity.wait_event, CPU when the active session waits on nothing"
+    - sessions:
+        usage: "GAUGE"
+        description: "Non-idle sessions of the bench database in this wait state at scrape time"
+
+# All sessions of `bench` by state, idle included (pool occupancy view).
+hotrow_sessions:
+  query: |
+    SELECT CASE WHEN backend_type = 'client backend' THEN 'client' ELSE backend_type END AS backend,
+           CASE WHEN state LIKE 'idle in transaction%' THEN 'idle_in_tx' ELSE coalesce(state, 'none') END AS state,
+           count(*)::float8 AS count
+    FROM pg_stat_activity
+    WHERE datname = current_database() AND pid <> pg_backend_pid()
+    GROUP BY 1, 2
+  master: true
+  metrics:
+    - backend:
+        usage: "LABEL"
+        description: "client or backend_type"
+    - state:
+        usage: "LABEL"
+        description: "active / idle / idle_in_tx / ..."
+    - count:
+        usage: "GAUGE"
+        description: "Sessions of the bench database by state"
+
+# ---------------------------------------------------------------------------
+# xmin horizon holders across the whole cluster: regular backends (the
+# 10-minute REPEATABLE READ report), walsenders that carry hot_standby_feedback
+# (variant B: their backend_xmin is the standby's horizon), replication slots
+# and prepared transactions.
+# ---------------------------------------------------------------------------
+hotrow_xmin:
+  query: |
+    SELECT 'backend' AS holder,
+           coalesce(max(age(backend_xmin)), 0)::float8 AS age_xids,
+           coalesce(max(extract(epoch FROM clock_timestamp() - xact_start))
+                    FILTER (WHERE backend_xmin IS NOT NULL), 0)::float8 AS oldest_xact_seconds
+    FROM pg_stat_activity
+    WHERE pid <> pg_backend_pid() AND backend_type <> 'walsender'
+    UNION ALL
+    SELECT 'walsender',
+           coalesce(max(age(backend_xmin)), 0)::float8,
+           0::float8
+    FROM pg_stat_activity
+    WHERE backend_type = 'walsender'
+    UNION ALL
+    SELECT 'replication_slot',
+           coalesce(max(greatest(age(xmin), age(catalog_xmin))), 0)::float8,
+           0::float8
+    FROM pg_replication_slots
+    UNION ALL
+    SELECT 'prepared_xact',
+           coalesce(max(age(transaction)), 0)::float8,
+           coalesce(max(extract(epoch FROM clock_timestamp() - prepared)), 0)::float8
+    FROM pg_prepared_xacts
+  master: true
+  metrics:
+    - holder:
+        usage: "LABEL"
+        description: "backend / walsender (hot_standby_feedback) / replication_slot / prepared_xact"
+    - age_xids:
+        usage: "GAUGE"
+        description: "max age(xmin) among holders of this kind, in transaction ids"
+    - oldest_xact_seconds:
+        usage: "GAUGE"
+        description: "Duration of the oldest transaction that holds a snapshot (backend_xmin IS NOT NULL), seconds"
+
+# ---------------------------------------------------------------------------
+# Main-fork sizes (pg_relation_size, as in the article). The ledger is
+# partitioned, so its heap and indexes are summed over the leaf partitions.
+# ---------------------------------------------------------------------------
+hotrow_relation:
+  query: |
+    SELECT r.relation, coalesce(r.bytes, 0)::float8 AS size_bytes
+    FROM (
+      SELECT 'wallet' AS relation, pg_relation_size(to_regclass('public.wallet')) AS bytes
+      UNION ALL SELECT 'wallet_pkey', pg_relation_size(to_regclass('public.wallet_pkey'))
+      UNION ALL SELECT 'wallet_snapshot', pg_relation_size(to_regclass('public.wallet_snapshot'))
+      UNION ALL SELECT 'wallet_snapshot_pkey', pg_relation_size(to_regclass('public.wallet_snapshot_pkey'))
+      UNION ALL SELECT 'ledger_rollup_state', pg_relation_size(to_regclass('public.ledger_rollup_state'))
+      UNION ALL SELECT 'ledger', (SELECT sum(pg_relation_size(relid))
+                                  FROM pg_partition_tree(to_regclass('public.ledger')) WHERE isleaf)
+      UNION ALL SELECT 'ledger_wallet_xid_idx', (SELECT sum(pg_relation_size(relid))
+                                                 FROM pg_partition_tree(to_regclass('public.ledger_wallet_xid_idx')) WHERE isleaf)
+      UNION ALL SELECT 'ledger_xid_idx', (SELECT sum(pg_relation_size(relid))
+                                          FROM pg_partition_tree(to_regclass('public.ledger_xid_idx')) WHERE isleaf)
+    ) r
+  master: true
+  metrics:
+    - relation:
+        usage: "LABEL"
+        description: "Relation (ledger* = sum over leaf partitions)"
+    - size_bytes:
+        usage: "GAUGE"
+        description: "pg_relation_size (main fork), bytes"
+
+# ---------------------------------------------------------------------------
+# pg_stat_user_tables for the bench tables. ledger = sum over its partitions.
+# HOT share = rate(n_tup_hot_upd) / rate(n_tup_upd);
+# n_tup_newpage_upd (PG16+) = non-HOT updates whose new version left the page.
+# ---------------------------------------------------------------------------
+hotrow_table:
+  query: |
+    SELECT relation,
+           sum(n_tup_ins)::float8 AS n_tup_ins,
+           sum(n_tup_upd)::float8 AS n_tup_upd,
+           sum(n_tup_hot_upd)::float8 AS n_tup_hot_upd,
+           sum(n_tup_newpage_upd)::float8 AS n_tup_newpage_upd,
+           sum(n_live_tup)::float8 AS n_live_tup,
+           sum(n_dead_tup)::float8 AS n_dead_tup,
+           sum(vacuum_count)::float8 AS vacuum_count,
+           sum(autovacuum_count)::float8 AS autovacuum_count,
+           (sum(total_autovacuum_time) / 1000)::float8 AS autovacuum_seconds,
+           coalesce(extract(epoch FROM max(last_autovacuum)), 0)::float8 AS last_autovacuum_timestamp
+    FROM (
+      SELECT CASE WHEN p.relid IS NOT NULL THEN 'ledger' ELSE t.relname::text END AS relation, t.*
+      FROM pg_stat_user_tables t
+      LEFT JOIN pg_partition_tree(to_regclass('public.ledger')) p ON p.relid = t.relid AND p.isleaf
+      WHERE (t.schemaname = 'public' AND t.relname IN ('wallet', 'wallet_snapshot', 'ledger_rollup_state'))
+         OR p.relid IS NOT NULL
+    ) x
+    GROUP BY relation
+  master: true
+  metrics:
+    - relation:
+        usage: "LABEL"
+        description: "Table (ledger = sum over leaf partitions)"
+    - n_tup_ins:
+        usage: "COUNTER"
+        description: "Rows inserted"
+    - n_tup_upd:
+        usage: "COUNTER"
+        description: "Rows updated (HOT included)"
+    - n_tup_hot_upd:
+        usage: "COUNTER"
+        description: "HOT updates (no new index entry)"
+    - n_tup_newpage_upd:
+        usage: "COUNTER"
+        description: "Updates whose new version went to another heap page (never HOT)"
+    - n_live_tup:
+        usage: "GAUGE"
+        description: "Estimated live rows"
+    - n_dead_tup:
+        usage: "GAUGE"
+        description: "Estimated dead rows"
+    - vacuum_count:
+        usage: "COUNTER"
+        description: "Manual VACUUMs"
+    - autovacuum_count:
+        usage: "COUNTER"
+        description: "Autovacuum runs"
+    - autovacuum_seconds:
+        usage: "COUNTER"
+        description: "Total time spent in autovacuum of this table, seconds (PG18 total_autovacuum_time)"
+    - last_autovacuum_timestamp:
+        usage: "GAUGE"
+        description: "Unix time of the last autovacuum, 0 if never"
+
+# (Auto)vacuum in progress on the bench tables (pg_stat_progress_vacuum).
+# A series exists only while a vacuum runs: Grafana draws it as a region,
+# which shows how fast the bloat goes away after the horizon is released.
+hotrow_vacuum:
+  query: |
+    SELECT c.relname::text AS relation,
+           v.phase,
+           1::float8 AS running,
+           v.heap_blks_total::float8 AS heap_blks_total,
+           v.heap_blks_scanned::float8 AS heap_blks_scanned,
+           v.heap_blks_vacuumed::float8 AS heap_blks_vacuumed,
+           v.index_vacuum_count::float8 AS index_vacuum_count,
+           v.num_dead_item_ids::float8 AS num_dead_item_ids
+    FROM pg_stat_progress_vacuum v
+    JOIN pg_class c ON c.oid = v.relid
+    WHERE v.datname = current_database()
+  master: true
+  metrics:
+    - relation:
+        usage: "LABEL"
+        description: "Table being vacuumed (a ledger partition shows under its own name)"
+    - phase:
+        usage: "LABEL"
+        description: "pg_stat_progress_vacuum.phase"
+    - running:
+        usage: "GAUGE"
+        description: "1 while a vacuum of this table runs"
+    - heap_blks_total:
+        usage: "GAUGE"
+        description: "Heap blocks of the table"
+    - heap_blks_scanned:
+        usage: "GAUGE"
+        description: "Heap blocks scanned so far"
+    - heap_blks_vacuumed:
+        usage: "GAUGE"
+        description: "Heap blocks vacuumed so far"
+    - index_vacuum_count:
+        usage: "GAUGE"
+        description: "Completed index vacuum cycles"
+    - num_dead_item_ids:
+        usage: "GAUGE"
+        description: "Dead item identifiers collected since the last index vacuum cycle"
+
+# ---------------------------------------------------------------------------
+# Database-level counters (pg_stat_database for bench).
+# ---------------------------------------------------------------------------
+hotrow_db:
+  query: |
+    SELECT xact_commit::float8 AS xact_commit,
+           xact_rollback::float8 AS xact_rollback,
+           deadlocks::float8 AS deadlocks,
+           tup_inserted::float8 AS tup_inserted,
+           tup_updated::float8 AS tup_updated,
+           blks_hit::float8 AS blks_hit,
+           blks_read::float8 AS blks_read,
+           numbackends::float8 AS numbackends
+    FROM pg_stat_database
+    WHERE datname = current_database()
+  master: true
+  metrics:
+    - xact_commit:
+        usage: "COUNTER"
+        description: "Committed transactions in bench"
+    - xact_rollback:
+        usage: "COUNTER"
+        description: "Rolled back transactions in bench (optimistic conflicts, lock/tx timeouts, rejected debits)"
+    - deadlocks:
+        usage: "COUNTER"
+        description: "Deadlocks detected"
+    - tup_inserted:
+        usage: "COUNTER"
+        description: "Rows inserted"
+    - tup_updated:
+        usage: "COUNTER"
+        description: "Rows updated"
+    - blks_hit:
+        usage: "COUNTER"
+        description: "Shared buffer hits"
+    - blks_read:
+        usage: "COUNTER"
+        description: "Blocks read from the OS"
+    - numbackends:
+        usage: "GAUGE"
+        description: "Backends connected to bench"
+
+# ---------------------------------------------------------------------------
+# WAL volume (pg_stat_wal; PG18 moved write/sync counters to pg_stat_io).
+# ---------------------------------------------------------------------------
+hotrow_wal:
+  query: |
+    SELECT wal_records::float8 AS records,
+           wal_fpi::float8 AS fpi,
+           wal_bytes::float8 AS bytes,
+           wal_buffers_full::float8 AS buffers_full
+    FROM pg_stat_wal
+  master: true
+  metrics:
+    - records:
+        usage: "COUNTER"
+        description: "WAL records generated"
+    - fpi:
+        usage: "COUNTER"
+        description: "WAL full page images generated"
+    - bytes:
+        usage: "COUNTER"
+        description: "WAL bytes generated"
+    - buffers_full:
+        usage: "COUNTER"
+        description: "Times WAL buffers were full and a backend had to write WAL itself"
+
+# WAL writes and fsyncs (pg_stat_io, object = wal, context = normal).
+# track_wal_io_timing = on, so the time columns are filled.
+# Mean fsync latency = rate(fsync_seconds) / rate(fsyncs).
+hotrow_wal_io:
+  query: |
+    SELECT CASE WHEN backend_type IN ('client backend', 'walwriter') THEN backend_type ELSE 'other' END AS backend_type,
+           sum(writes)::float8 AS writes,
+           sum(write_bytes)::float8 AS write_bytes,
+           (sum(write_time) / 1000)::float8 AS write_seconds,
+           sum(fsyncs)::float8 AS fsyncs,
+           (sum(fsync_time) / 1000)::float8 AS fsync_seconds
+    FROM pg_stat_io
+    WHERE object = 'wal' AND context = 'normal'
+    GROUP BY 1
+  master: true
+  metrics:
+    - backend_type:
+        usage: "LABEL"
+        description: "client backend / walwriter / other"
+    - writes:
+        usage: "COUNTER"
+        description: "WAL write calls"
+    - write_bytes:
+        usage: "COUNTER"
+        description: "WAL bytes written"
+    - write_seconds:
+        usage: "COUNTER"
+        description: "Time in WAL writes, seconds"
+    - fsyncs:
+        usage: "COUNTER"
+        description: "WAL fsync calls"
+    - fsync_seconds:
+        usage: "COUNTER"
+        description: "Time in WAL fsyncs, seconds"
+
+# ---------------------------------------------------------------------------
+# pg_stat_statements: top 25 application statements of bench by calls:
+# anything that touches wallet / ledger / wallet_snapshot /
+# ledger_rollup_state, advisory locks, and transaction control
+# (COMMIT time = WAL flush for the JPA strategies). Monitoring queries are
+# excluded. Buffers per call = rate(shared_blks_hit + shared_blks_read)
+# / rate(calls). Hot and cold operations share one statement text, so this is
+# a blend; the pure hot-row cost is hotrow_probe_wallet below.
+# ---------------------------------------------------------------------------
+hotrow_stmt:
+  query: |
+    SELECT s.queryid::text AS queryid,
+           left(regexp_replace(s.query, '\s+', ' ', 'g'), 120) AS query,
+           s.calls::float8 AS calls,
+           s.rows::float8 AS rows,
+           (s.total_exec_time / 1000)::float8 AS exec_seconds,
+           s.shared_blks_hit::float8 AS shared_blks_hit,
+           s.shared_blks_read::float8 AS shared_blks_read,
+           s.shared_blks_dirtied::float8 AS shared_blks_dirtied,
+           s.wal_records::float8 AS wal_records,
+           s.wal_bytes::float8 AS wal_bytes,
+           s.wal_fpi::float8 AS wal_fpi
+    FROM pg_stat_statements s
+    WHERE s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND s.toplevel
+      AND (s.query ~* '\m(wallet|ledger|wallet_snapshot|ledger_rollup_state)\M'
+           OR s.query ~* 'pg_advisory'
+           OR s.query ~* 'bench\.ledger_debit'
+           OR s.query ~* '^\s*(begin|commit|rollback|start transaction)\M')
+      AND s.query !~* '(pg_stat|pg_partition_tree|pg_relation_size|bench\.probe_|^\s*(create|alter|drop|truncate|vacuum|analyze|explain)\M)'
+    ORDER BY s.calls DESC
+    LIMIT 25
+  master: true
+  metrics:
+    - queryid:
+        usage: "LABEL"
+        description: "pg_stat_statements queryid"
+    - query:
+        usage: "LABEL"
+        description: "Normalized statement text, first 120 characters"
+    - calls:
+        usage: "COUNTER"
+        description: "Executions"
+    - rows:
+        usage: "COUNTER"
+        description: "Rows returned or affected"
+    - exec_seconds:
+        usage: "COUNTER"
+        description: "Total execution time, seconds (includes lock waits inside the statement)"
+    - shared_blks_hit:
+        usage: "COUNTER"
+        description: "Shared buffer hits"
+    - shared_blks_read:
+        usage: "COUNTER"
+        description: "Shared blocks read"
+    - shared_blks_dirtied:
+        usage: "COUNTER"
+        description: "Shared blocks dirtied"
+    - wal_records:
+        usage: "COUNTER"
+        description: "WAL records"
+    - wal_bytes:
+        usage: "COUNTER"
+        description: "WAL bytes"
+    - wal_fpi:
+        usage: "COUNTER"
+        description: "WAL full page images"
+
+# ---------------------------------------------------------------------------
+# Probe: cost of finding the live version of the hot wallet row without a
+# lock (bench.probe_wallet = EXPLAIN (ANALYZE, BUFFERS) SELECT balance ...).
+# Units of buffers per lookup -> thousands under a held xmin horizon.
+# ---------------------------------------------------------------------------
+hotrow_probe_wallet:
+  query: |
+    SELECT shared_hit::float8 AS shared_hit,
+           shared_read::float8 AS shared_read,
+           (exec_ms / 1000)::float8 AS exec_seconds
+    FROM bench.probe_wallet(1)
+  master: true
+  metrics:
+    - shared_hit:
+        usage: "GAUGE"
+        description: "Shared buffer hits of one lookup of the hot wallet row"
+    - shared_read:
+        usage: "GAUGE"
+        description: "Shared blocks read by that lookup"
+    - exec_seconds:
+        usage: "GAUGE"
+        description: "Execution time of that lookup, seconds"
+
+# Probe: cost of the ledger tail sum of the hot wallet (index-only scan;
+# heap_fetches > 0 when the visibility map loses all-visible under a held
+# horizon).
+hotrow_probe_ledger:
+  query: |
+    SELECT shared_hit::float8 AS shared_hit,
+           shared_read::float8 AS shared_read,
+           heap_fetches::float8 AS heap_fetches,
+           tail_rows::float8 AS tail_rows,
+           (exec_ms / 1000)::float8 AS exec_seconds
+    FROM bench.probe_ledger_tail(1)
+  master: true
+  metrics:
+    - shared_hit:
+        usage: "GAUGE"
+        description: "Shared buffer hits of one tail sum of the hot wallet"
+    - shared_read:
+        usage: "GAUGE"
+        description: "Shared blocks read by that tail sum"
+    - heap_fetches:
+        usage: "GAUGE"
+        description: "Heap fetches of the index-only scan"
+    - tail_rows:
+        usage: "GAUGE"
+        description: "Ledger rows after the latest snapshot of the hot wallet"
+    - exec_seconds:
+        usage: "GAUGE"
+        description: "Execution time of that tail sum, seconds"

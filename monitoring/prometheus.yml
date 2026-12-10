@@ -1,0 +1,44 @@
+# Prometheus for the hot-row bench.
+#
+# 5 s scrape: the article reads rates over 10 s / 30 s windows, so a 10 s
+# window still holds two samples. k6 pushes its own series through the remote
+# write receiver (--web.enable-remote-write-receiver in docker-compose.yml),
+# they need no scrape job here.
+
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Four identical Spring Boot instances. Micrometer already tags every meter
+  # with instance=appN (BENCH_INSTANCE) and strategy; honor_labels keeps those
+  # tags instead of renaming them to exported_instance, and the relabel makes
+  # the target label identical (app1..app4) for series such as `up`, which the
+  # application does not expose itself.
+  - job_name: apps
+    metrics_path: /actuator/prometheus
+    honor_labels: true
+    static_configs:
+      - targets: ["app1:8080", "app2:8080", "app3:8080", "app4:8080"]
+    relabel_configs:
+      - source_labels: [__address__]
+        regex: "([^:]+):\\d+"
+        target_label: instance
+        replacement: "$1"
+
+  # postgres_exporter: default collectors + monitoring/postgres-exporter/queries.yaml
+  # (hotrow_* series: wait events, xmin horizon, relation sizes, HOT ratio,
+  # WAL, pg_stat_statements, hot-row probes). Probes run EXPLAIN ANALYZE, so
+  # the timeout is generous; a slow scrape shows up as a gap, not as a stall.
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+        labels:
+          instance: postgres
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          instance: prometheus

@@ -1,0 +1,15 @@
+apiVersion: 1
+
+providers:
+  - name: hot-row-bench
+    orgId: 1
+    type: file
+    folder: ""
+    # The JSON in monitoring/grafana/dashboards is the source of truth:
+    # edits made in the UI are not saved back.
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

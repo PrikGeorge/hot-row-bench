@@ -1,0 +1,245 @@
+# Hot-row bench: one PostgreSQL 18, four identical app instances (one strategy
+# per run), k6 / psql tools on demand, optional Prometheus + Grafana.
+#
+#   ./bench.sh up            # postgres (+ monitoring)
+#   ./bench.sh run atomic 1000 0.05
+#
+# All knobs come from environment variables exported by bench.sh; defaults
+# below are the "fair setup" of the article.
+
+x-app: &app
+  build: ./app
+  image: hot-row-bench-app:latest
+  depends_on:
+    postgres:
+      condition: service_healthy
+  cpus: ${APP_CPUS:-1.5}
+  mem_limit: ${APP_MEM:-1g}
+  stop_grace_period: 5s
+  environment: &app-env
+    BENCH_STRATEGY: ${BENCH_STRATEGY:-atomic}
+    BENCH_HOT_WALLET_ID: ${BENCH_HOT_WALLET_ID:-1}
+    BENCH_POOL_SIZE: ${BENCH_POOL_SIZE:-50}
+    BENCH_POOL_TIMEOUT_MS: ${BENCH_POOL_TIMEOUT_MS:-5000}
+    BENCH_LOCK_TIMEOUT_MS: ${BENCH_LOCK_TIMEOUT_MS:-3000}
+    BENCH_LOCK_TIMEOUT_MODE: ${BENCH_LOCK_TIMEOUT_MODE:-session}
+    BENCH_STATEMENT_TIMEOUT_MS: ${BENCH_STATEMENT_TIMEOUT_MS:-5000}
+    # 0 = no Spring transaction timeout (statement_timeout bounds every strategy)
+    BENCH_TX_TIMEOUT_S: ${BENCH_TX_TIMEOUT_S:-0}
+    BENCH_BULKHEAD: ${BENCH_BULKHEAD:-off}
+    BENCH_BULKHEAD_LIMIT: ${BENCH_BULKHEAD_LIMIT:-10}
+    BENCH_BULKHEAD_SCOPE: ${BENCH_BULKHEAD_SCOPE:-all}
+    BENCH_BULKHEAD_WAIT_MS: ${BENCH_BULKHEAD_WAIT_MS:-${BENCH_POOL_TIMEOUT_MS:-5000}}
+    BENCH_RETRY_ON_LOCK_TIMEOUT: ${BENCH_RETRY_ON_LOCK_TIMEOUT:-false}
+    BENCH_RETRY_MAX_RETRIES: ${BENCH_RETRY_MAX_RETRIES:-5}
+    BENCH_RETRY_DELAY_MS: ${BENCH_RETRY_DELAY_MS:-2}
+    BENCH_RETRY_JITTER_MS: ${BENCH_RETRY_JITTER_MS:-2}
+    BENCH_RETRY_MULTIPLIER: ${BENCH_RETRY_MULTIPLIER:-2}
+    BENCH_RETRY_MAX_DELAY_MS: ${BENCH_RETRY_MAX_DELAY_MS:-100}
+    BENCH_ROLLUP_ENABLED: "false"
+    BENCH_ROLLUP_INTERVAL_MS: ${BENCH_ROLLUP_INTERVAL_MS:-1000}
+    BENCH_ROLLUP_MIN_ROWS: ${BENCH_ROLLUP_MIN_ROWS:-32}
+    DB_URL: jdbc:postgresql://postgres:5432/bench
+    DB_USER: bench
+    DB_PASSWORD: bench
+    # Explicit G1: with 1 GiB the JVM ergonomics would silently pick Serial GC.
+    JAVA_TOOL_OPTIONS: >-
+      -XX:+UseG1GC -XX:MaxRAMPercentage=70 -XX:+AlwaysPreTouch
+      -XX:+ExitOnOutOfMemoryError ${APP_EXTRA_JAVA_OPTS:-}
+
+services:
+  postgres:
+    image: postgres:18.7
+    shm_size: 1g
+    cpus: ${PG_CPUS:-6}
+    mem_limit: ${PG_MEM:-8g}
+    environment:
+      POSTGRES_DB: bench
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    # The server log goes through the Docker json-file driver onto the same disk
+    # as the WAL; rotate it so an overload storm cannot fill the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      # 300 fits 4 apps x pool 50 + tools, and pgbench -c 200 of the calibration (apps stopped)
+      - -c
+      - max_connections=300
+      - -c
+      - synchronous_commit=on
+      - -c
+      - track_io_timing=on
+      - -c
+      - track_wal_io_timing=on
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.max=10000
+      - -c
+      # also statements inside bench.ledger_debit (toplevel=false rows)
+      - pg_stat_statements.track=all
+      - -c
+      - max_wal_size=8GB
+      # The PostgreSQL default: checkpoints (and the FPI after them) happen in every
+      # phase of a run, as in production; pg_stat_checkpointer is sampled into tables.csv.
+      - -c
+      - checkpoint_timeout=5min
+      # No log line per lock wait / per failed statement while measuring an overload
+      - -c
+      - log_lock_waits=off
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - deadlock_timeout=1s
+      - -c
+      - log_autovacuum_min_duration=0
+      - -c
+      - idle_in_transaction_session_timeout=0
+      - -c
+      - transaction_timeout=0
+      - -c
+      - huge_pages=off
+      # PG_FSYNC=off emulates a drive with power-loss protection (flush ~free): diagnostic
+      # mode only, such results are labelled. Default: on (real durability).
+      - -c
+      - fsync=${PG_FSYNC:-on}
+    # All published ports listen on loopback only: the stand uses trivial passwords
+    # (bench, admin/admin). On a remote server reach them through an SSH tunnel.
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      # postgres:18 images keep PGDATA under /var/lib/postgresql/18/docker
+      - pgdata:/var/lib/postgresql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bench -d bench"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  app1:
+    <<: *app
+    ports: ["127.0.0.1:18081:8080"]
+    environment:
+      <<: *app-env
+      BENCH_INSTANCE: app1
+      # The ledger rollup worker runs in exactly one instance.
+      BENCH_ROLLUP_ENABLED: "true"
+  app2:
+    <<: *app
+    ports: ["127.0.0.1:18082:8080"]
+    environment:
+      <<: *app-env
+      BENCH_INSTANCE: app2
+  app3:
+    <<: *app
+    ports: ["127.0.0.1:18083:8080"]
+    environment:
+      <<: *app-env
+      BENCH_INSTANCE: app3
+  app4:
+    <<: *app
+    ports: ["127.0.0.1:18084:8080"]
+    environment:
+      <<: *app-env
+      BENCH_INSTANCE: app4
+
+  # Load generator (on demand): docker compose run --rm k6 run /scripts/hot-row.js
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: ["tools"]
+    cpus: ${K6_CPUS:-4}
+    mem_limit: ${K6_MEM:-8g}
+    volumes:
+      - ./load:/scripts:ro
+      - ./results:/results
+    environment:
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: "p(50),p(90),p(99),p(99.9),max"
+      K6_PROMETHEUS_RW_PUSH_INTERVAL: 5s
+      # Windowed p99 in Grafana needs a native histogram: the trend stats above
+      # are cumulative since the start of the test.
+      K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM: "true"
+      # No anonymous usage report from the bench.
+      K6_NO_USAGE_REPORT: "true"
+
+  # psql / pgbench / pg_test_fsync / samplers (on demand)
+  pgtools:
+    image: postgres:18.7
+    profiles: ["tools"]
+    entrypoint: ["bash"]
+    cpus: ${PGTOOLS_CPUS:-2}
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: bench
+      PGUSER: bench
+      PGPASSWORD: bench
+    volumes:
+      - ./db:/db:ro
+      - ./calib:/calib:ro
+      - ./observe:/observe:ro
+      - ./results:/results
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: ["monitoring"]
+    cpus: 1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-remote-write-receiver
+      - --web.enable-lifecycle
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    profiles: ["monitoring"]
+    cpus: 0.5
+    # Custom hotrow_* queries (wait events, xmin horizon, sizes, HOT share,
+    # WAL, pg_stat_statements, hot-row probes): monitoring/postgres-exporter/queries.yaml.
+    # --extend.query-path is DEPRECATED in v0.21 but still supported.
+    # Collection stays under the 4 s Prometheus scrape timeout.
+    command:
+      - --extend.query-path=/etc/postgres-exporter/queries.yaml
+      - --collection-timeout=4s
+    environment:
+      # application_name lets the observe/ samplers filter the exporter out.
+      # lock_timeout (ms, sent as a startup parameter by lib/pq): the exporter
+      # runs all queries on one connection, so a size/probe query queued behind
+      # an AccessExclusiveLock (bench.reset TRUNCATE) must fail fast instead of
+      # stalling the whole scrape.
+      DATA_SOURCE_NAME: postgresql://bench:bench@postgres:5432/bench?sslmode=disable&application_name=postgres_exporter&lock_timeout=500
+    volumes:
+      - ./monitoring/postgres-exporter/queries.yaml:/etc/postgres-exporter/queries.yaml:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:13.0.14
+    profiles: ["monitoring"]
+    cpus: 1
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+volumes:
+  pgdata:
+  promdata:
